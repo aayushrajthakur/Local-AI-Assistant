@@ -1,0 +1,1 @@
+"""Modular desktop assistant application."""

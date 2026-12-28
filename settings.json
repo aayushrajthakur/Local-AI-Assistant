@@ -1,0 +1,7 @@
+{
+  "url": "http://localhost:11434",
+  "model": "qwen3.5:4b",
+  "assistant_name": "Dior",
+  "voice": true,
+  "weather_location": "Janakpur, Nepal"
+}

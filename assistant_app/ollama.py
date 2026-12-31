@@ -128,6 +128,12 @@ def stream_chat(url, model, messages, events, cancelled, tools=None, tool_host=N
                 if name == "search_images":
                     events.put(("image_search_error", str(exc)))
             else:
+                if name == "get_top_news":
+                    events.put(("direct_tool_result", result))
+                    return ""
+                if name in {"show_map", "show_map_at_current_location"}:
+                    events.put(("chat_map_result", result))
+                    return ""
                 if name == "search_images":
                     events.put(("image_search_results", result))
             conversation.append(

@@ -18,6 +18,7 @@ class MCPToolHost:
         "get_current_location",
         "measure_distance_from_current_location",
         "get_current_weather_at_current_location",
+        "show_map_at_current_location",
     }
     DEFAULT_TOOL_TIMEOUT_SECONDS = 30
     LOCATION_TOOL_TIMEOUT_SECONDS = 45
@@ -45,6 +46,18 @@ class MCPToolHost:
             raise TimeoutError("Timed out while starting the local MCP tools.")
         if self._error:
             raise RuntimeError(f"Could not start local MCP tools: {self._error}") from self._error
+
+    def restart(self):
+        """Restart the bundled MCP server without restarting the desktop app."""
+        self.close()
+        self._ready = threading.Event()
+        self._loop = None
+        self._shutdown_event = None
+        self._thread = None
+        self._session = None
+        self._tools = []
+        self._error = None
+        self.start()
 
     def _run(self):
         self._loop = asyncio.new_event_loop()

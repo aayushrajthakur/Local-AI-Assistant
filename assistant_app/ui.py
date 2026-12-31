@@ -1,13 +1,18 @@
 import json
 import queue
 import math
+import subprocess
+import sys
 import threading
 import tkinter as tk
+from datetime import datetime
+from pathlib import Path
 from tkinter import messagebox, scrolledtext
 
 from PIL import ImageTk
 
 from .image_gallery import ImageGallery, download_thumbnail, open_external_url
+from .map_view import MAP_VIEW_SIZE, MapViewError, render_map
 from .math_format import format_math_text
 from .mcp_host import MCPToolHost
 from .ollama import check_ollama, stream_chat
@@ -22,7 +27,12 @@ SYSTEM_PROMPT = (
     "numeric value, use plain Unicode text only: never use LaTeX, dollar-sign "
     "math delimiters, or backslash commands. Use symbols such as ×, ·, ÷, √, "
     "≈, ≤, ≥, superscripts, and subscripts where appropriate. Use tools when "
-    "the user asks for current weather or basic device information. Use the "
+    "the user asks for the current time, current weather, or basic device "
+    "information. For time requests, always call get_current_time and use its "
+    "result; it reports the computer's configured local timezone. Use the "
+    "get_top_news tool whenever the user asks for the latest news or headlines. "
+    "Whenever the user asks to see a map of a named place, call show_map. "
+    "For a map of the user's current location, call show_map_at_current_location. "
     "search_images tool whenever the user asks to search for or find pictures, "
     "images, or photos, and show its results inline in chat. Do not claim "
     "to generate images. Use the location and map tools for requested place "
@@ -87,6 +97,9 @@ class DesktopAssistant:
         self.cancelled = threading.Event()
         self.tool_definitions = []
         self.mcp_host = MCPToolHost()
+        self.mcp_reload_in_progress = False
+        self._feature_call_lock = threading.Lock()
+        self._feature_calls_active = 0
         self.location_access_enabled = True
         self.mcp_host.set_location_access(self.location_access_enabled)
         self.location_loading = False
@@ -95,6 +108,9 @@ class DesktopAssistant:
         self.chat_image_generation = 0
         self.chat_image_labels = {}
         self.chat_image_photos = {}
+        self.chat_map_generation = 0
+        self.chat_map_labels = {}
+        self.chat_map_photos = {}
 
         try:
             settings = load_settings()
@@ -218,6 +234,19 @@ class DesktopAssistant:
         self.prompt.focus_set()
 
     def _build_chat_page(self, page):
+        clock_bar = tk.Frame(page, bg=COLORS["background"])
+        clock_bar.pack(fill="x", padx=26, pady=(0, 5))
+        self.chat_clock_label = tk.Label(
+            clock_bar,
+            text="",
+            bg=COLORS["background"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="e",
+        )
+        self.chat_clock_label.pack(side="right")
+        self._update_chat_clock()
+
         self.chat = scrolledtext.ScrolledText(
             page,
             height=6,
@@ -326,6 +355,12 @@ class DesktopAssistant:
             pady=(0, 14),
             before=footer,
         )
+
+    def _update_chat_clock(self):
+        now = datetime.now().astimezone()
+        formatted_time = now.strftime("%I:%M %p").lstrip("0")
+        self.chat_clock_label.configure(text=formatted_time)
+        self.root.after(1000, self._update_chat_clock)
 
     def _build_weather_page(self, page):
         card = self._card(page)
@@ -519,7 +554,52 @@ class DesktopAssistant:
         self.tools_result.pack(fill="x", anchor="w")
 
     def _build_settings_page(self, page):
-        card = self._card(page)
+        page.grid_rowconfigure(0, weight=1)
+        page.grid_columnconfigure(0, weight=1)
+        content_frame = tk.Frame(page, bg=COLORS["background"])
+        content_frame.grid(row=0, column=0, sticky="nsew")
+        content_frame.grid_rowconfigure(0, weight=1)
+        content_frame.grid_columnconfigure(0, weight=1)
+        self.settings_canvas = tk.Canvas(
+            content_frame,
+            bg=COLORS["background"],
+            highlightthickness=0,
+        )
+        self.settings_canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = tk.Scrollbar(
+            content_frame,
+            orient="vertical",
+            command=self.settings_canvas.yview,
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.settings_canvas.configure(yscrollcommand=scrollbar.set)
+        self.settings_content = tk.Frame(
+            self.settings_canvas,
+            bg=COLORS["background"],
+        )
+        content_window = self.settings_canvas.create_window(
+            (0, 0),
+            window=self.settings_content,
+            anchor="nw",
+        )
+        self.settings_content.bind(
+            "<Configure>",
+            lambda _event: self.settings_canvas.configure(
+                scrollregion=self.settings_canvas.bbox("all")
+            ),
+        )
+        self.settings_canvas.bind(
+            "<Configure>",
+            lambda event: self.settings_canvas.itemconfigure(
+                content_window,
+                width=event.width,
+            ),
+        )
+        self.root.bind_all("<MouseWheel>", self._scroll_settings_page, add="+")
+        self.root.bind_all("<Button-4>", self._scroll_settings_page, add="+")
+        self.root.bind_all("<Button-5>", self._scroll_settings_page, add="+")
+
+        card = self._card(self.settings_content)
         tk.Label(
             card,
             text="Assistant identity",
@@ -561,6 +641,57 @@ class DesktopAssistant:
         )
         self._entry(card, self.model_var).pack(fill="x")
         self._button(card, "Save and check connection", self.check_connection).pack(anchor="w", pady=(18, 0))
+
+        updates_card = self._card(self.settings_content)
+        tk.Label(
+            updates_card,
+            text="Apply project updates",
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+            font=("Segoe UI", 15, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            updates_card,
+            text=(
+                "Reload MCP tools to discover new tools without restarting the app. "
+                "Restart the desktop app to load code or interface changes; this "
+                "closes the current chat."
+            ),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 10),
+            wraplength=700,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 12))
+        self.mcp_reload_button = self._button(
+            updates_card,
+            "Reload MCP tools",
+            self.reload_mcp_tools,
+        )
+        self.mcp_reload_button.configure(state="disabled")
+        self.mcp_reload_button.pack(anchor="w", pady=(0, 10))
+        self._button(
+            updates_card,
+            "Restart desktop app",
+            self.restart_app,
+        ).pack(anchor="w")
+
+    def _scroll_settings_page(self, event):
+        if not self.pages["settings"].winfo_ismapped():
+            return
+        widget = event.widget
+        while widget is not None and widget is not self.settings_content:
+            widget = getattr(widget, "master", None)
+        if widget is None:
+            return
+        if getattr(event, "num", None) == 4:
+            direction = -1
+        elif getattr(event, "num", None) == 5:
+            direction = 1
+        else:
+            direction = -1 if event.delta > 0 else 1
+        self.settings_canvas.yview_scroll(direction, "units")
+        return "break"
 
     def _card(self, page):
         card = tk.Frame(
@@ -824,6 +955,92 @@ class DesktopAssistant:
             self.events.put((event_name, result))
         except Exception as exc:
             self.events.put(("feature_error", (event_name, str(exc))))
+        finally:
+            with self._feature_call_lock:
+                self._feature_calls_active -= 1
+
+    def _start_feature_call(self, tool_name, arguments, event_name):
+        with self._feature_call_lock:
+            if self.mcp_reload_in_progress:
+                self.events.put(
+                    (
+                        "feature_error",
+                        (event_name, "MCP tools are reloading; retry this action in a moment."),
+                    )
+                )
+                return False
+            self._feature_calls_active += 1
+        threading.Thread(
+            target=self._call_feature,
+            args=(tool_name, arguments, event_name),
+            daemon=True,
+        ).start()
+        return True
+
+    def reload_mcp_tools(self):
+        if self.busy or self.is_listening:
+            messagebox.showinfo(
+                "MCP tools",
+                "Wait for the current chat or voice request to finish before reloading tools.",
+            )
+            return
+        with self._feature_call_lock:
+            if self.mcp_reload_in_progress:
+                return
+            tool_calls_active = self._feature_calls_active > 0
+            if not tool_calls_active:
+                self.mcp_reload_in_progress = True
+        if tool_calls_active:
+            messagebox.showinfo(
+                "MCP tools",
+                "Wait for current tool requests to finish before reloading tools.",
+            )
+            return
+        self.mcp_reload_button.configure(state="disabled")
+        self.send_button.configure(state="disabled")
+        self.voice_button.configure(state="disabled")
+        self.status.configure(text="Reloading MCP tools...")
+        threading.Thread(target=self._reload_mcp_host, daemon=True).start()
+
+    def _reload_mcp_host(self):
+        try:
+            self.mcp_host.restart()
+            self.events.put(("mcp_reloaded", self.mcp_host.ollama_tools()))
+        except Exception as exc:
+            self.events.put(("mcp_reload_error", str(exc)))
+
+    def _finish_mcp_reload(self):
+        with self._feature_call_lock:
+            self.mcp_reload_in_progress = False
+        self.mcp_reload_button.configure(state="normal")
+        self.send_button.configure(state="normal")
+        self.voice_button.configure(state="normal")
+
+    def restart_app(self):
+        if self.mcp_reload_in_progress:
+            messagebox.showinfo(
+                "Restart desktop app",
+                "Wait for the MCP tool reload to finish before restarting.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Restart desktop app",
+            "Restart the app to load code and interface changes? "
+            "The current chat will be cleared.",
+        ):
+            return
+        if not self._save_settings():
+            return
+        script_path = Path(sys.argv[0]).resolve()
+        try:
+            subprocess.Popen(
+                [sys.executable, str(script_path), *sys.argv[1:]],
+                cwd=str(script_path.parent),
+            )
+        except OSError as exc:
+            messagebox.showerror("Restart desktop app", f"Could not restart: {exc}")
+            return
+        self.close(save_settings=False)
 
     def get_weather(self):
         location = self.location_var.get().strip()
@@ -832,30 +1049,20 @@ class DesktopAssistant:
             return
         self._save_settings()
         self.weather_result.configure(text="Getting current weather...")
-        threading.Thread(
-            target=self._call_feature,
-            args=("get_current_weather", {"location": location}, "weather_result"),
-            daemon=True,
-        ).start()
+        self._start_feature_call(
+            "get_current_weather", {"location": location}, "weather_result"
+        )
 
     def get_system_info(self):
         self.system_result.configure(text="Reading basic device information...")
-        threading.Thread(
-            target=self._call_feature,
-            args=("get_system_info", {}, "system_result"),
-            daemon=True,
-        ).start()
+        self._start_feature_call("get_system_info", {}, "system_result")
 
     def get_my_location(self):
         if self.location_loading:
             return
         self.location_loading = True
         self.location_result.configure(text="Requesting a location fix from Windows...")
-        threading.Thread(
-            target=self._call_feature,
-            args=("get_current_location", {}, "location_result"),
-            daemon=True,
-        ).start()
+        self._start_feature_call("get_current_location", {}, "location_result")
 
     def measure_current_distance(self):
         destination = self.map_destination_var.get().strip()
@@ -863,15 +1070,11 @@ class DesktopAssistant:
             self.distance_result.configure(text="Enter a destination first.")
             return
         self.distance_result.configure(text="Finding the destination and measuring...")
-        threading.Thread(
-            target=self._call_feature,
-            args=(
-                "measure_distance_from_current_location",
-                {"destination": destination},
-                "distance_result",
-            ),
-            daemon=True,
-        ).start()
+        self._start_feature_call(
+            "measure_distance_from_current_location",
+            {"destination": destination},
+            "distance_result",
+        )
 
     def search_images(self):
         query = self.image_gallery.query_var.get().strip()
@@ -879,11 +1082,9 @@ class DesktopAssistant:
             self.image_gallery.show_error("Enter a subject to search for images.")
             return
         self.image_gallery.set_searching(query)
-        threading.Thread(
-            target=self._call_feature,
-            args=("search_images", {"query": query}, "gallery_search_results"),
-            daemon=True,
-        ).start()
+        self._start_feature_call(
+            "search_images", {"query": query}, "gallery_search_results"
+        )
 
     def _append_chat_widget(self, widget):
         self.chat.configure(state="normal")
@@ -897,6 +1098,113 @@ class DesktopAssistant:
         self.chat.insert("end", "\n")
         self.chat.configure(state="disabled")
         self.chat.see("end")
+
+    def _show_chat_map(self, payload):
+        try:
+            data = json.loads(payload)
+        except (TypeError, json.JSONDecodeError):
+            data = None
+        place = data.get("place") if isinstance(data, dict) else None
+        if not isinstance(place, str) or not place.strip():
+            self._clear_marked_chat_response()
+            self._append_chat("Map could not be displayed: invalid map data.\n", "notice")
+            self.history.append(
+                {
+                    "role": "assistant",
+                    "content": "The requested map could not be displayed.",
+                }
+            )
+            return
+
+        self._clear_marked_chat_response()
+        place = place.strip()
+        self._append_chat(f"\nMap view: {place}\n", "assistant_label")
+        map_frame = tk.Frame(
+            self.chat,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=8,
+            pady=8,
+        )
+        preview = tk.Label(
+            map_frame,
+            text="Loading map tiles...",
+            bg=COLORS["input"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 10),
+            width=56,
+            height=18,
+        )
+        preview.pack()
+        attribution = tk.Label(
+            map_frame,
+            text="© OpenStreetMap contributors",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        )
+        attribution.pack(anchor="e", pady=(5, 0))
+        attribution.bind(
+            "<Button-1>",
+            lambda _event: open_external_url(
+                "https://www.openstreetmap.org/copyright"
+            ),
+        )
+        self.chat_map_generation += 1
+        generation = self.chat_map_generation
+        self.chat_map_labels[generation] = preview
+        self._append_chat_widget(map_frame)
+        self.history.append(
+            {"role": "assistant", "content": f"Requested a map of {place}."}
+        )
+        map_width = max(420, min(MAP_VIEW_SIZE[0], self.chat.winfo_width() - 80))
+        map_height = round(map_width * MAP_VIEW_SIZE[1] / MAP_VIEW_SIZE[0])
+        threading.Thread(
+            target=self._load_chat_map,
+            args=(
+                generation,
+                data.get("latitude"),
+                data.get("longitude"),
+                data.get("zoom", 14),
+                map_width,
+                map_height,
+            ),
+            daemon=True,
+        ).start()
+
+    def _clear_marked_chat_response(self):
+        if not self.response_marked:
+            return
+        self.chat.configure(state="normal")
+        self.chat.delete("assistant_response", "end-1c")
+        self.chat.configure(state="disabled")
+        self.response_marked = False
+
+    def _load_chat_map(self, generation, latitude, longitude, zoom, width, height):
+        try:
+            image = render_map(latitude, longitude, zoom, width, height)
+        except MapViewError as exc:
+            self.events.put(("chat_map_image", (generation, None, str(exc))))
+        else:
+            self.events.put(("chat_map_image", (generation, image, None)))
+
+    def _handle_chat_map_image(self, generation, image, error):
+        label = self.chat_map_labels.pop(generation, None)
+        if label is None:
+            return
+        if error:
+            label.configure(
+                text=f"Map preview unavailable: {error}",
+                fg=COLORS["muted"],
+                wraplength=MAP_VIEW_SIZE[0],
+                height=4,
+            )
+            return
+        photo = ImageTk.PhotoImage(image)
+        self.chat_map_photos[generation] = photo
+        label.configure(image=photo, text="", width=0, height=0)
 
     def _show_pending_chat_images(self):
         for payload in self.pending_chat_image_payloads:
@@ -1050,6 +1358,25 @@ class DesktopAssistant:
                     self.pending_chat_image_payloads.append(value)
                 elif event == "image_search_error":
                     self.pending_chat_image_errors.append(value)
+                elif event == "chat_map_result":
+                    self._show_chat_map(value)
+                elif event == "chat_map_image":
+                    self._handle_chat_map_image(*value)
+                elif event == "direct_tool_result":
+                    answer = format_math_text(value)
+                    if self.response_marked:
+                        self.chat.configure(state="normal")
+                        self.chat.delete("assistant_response", "end-1c")
+                        self.chat.insert("end", answer, "message")
+                        self.chat.configure(state="disabled")
+                        self.chat.see("end")
+                        self.response_marked = False
+                    self.history.append(
+                        {
+                            "role": "assistant",
+                            "content": "Displayed the live headlines directly from the news feeds.",
+                        }
+                    )
                 elif event == "gallery_search_results":
                     self.image_gallery.show_results(value)
                 elif event == "image_thumbnail":
@@ -1107,6 +1434,7 @@ class DesktopAssistant:
                 elif event == "mcp_ready":
                     self.tool_definitions = value
                     self.tools_result.configure(text=self._format_tool_list(value))
+                    self.mcp_reload_button.configure(state="normal")
                     self.status.configure(text="MCP tools connected")
                     self.get_my_location()
                 elif event == "mcp_error":
@@ -1114,6 +1442,17 @@ class DesktopAssistant:
                     self.location_result.configure(
                         text=f"Current location lookup could not start: {value}"
                     )
+                    self.mcp_reload_button.configure(state="normal")
+                    self.status.configure(text="MCP tools unavailable")
+                elif event == "mcp_reloaded":
+                    self.tool_definitions = value
+                    self.tools_result.configure(text=self._format_tool_list(value))
+                    self._finish_mcp_reload()
+                    self.status.configure(text="MCP tools reloaded")
+                elif event == "mcp_reload_error":
+                    self.tool_definitions = []
+                    self.tools_result.configure(text=f"MCP tools unavailable: {value}")
+                    self._finish_mcp_reload()
                     self.status.configure(text="MCP tools unavailable")
                 elif event == "weather_result":
                     self.weather_result.configure(text=value)
@@ -1164,11 +1503,18 @@ class DesktopAssistant:
             except Exception as exc:
                 self.events.put(("voice_error", str(exc)))
 
-    def close(self):
+    def close(self, save_settings=True):
+        if self.mcp_reload_in_progress:
+            messagebox.showinfo(
+                "MCP tools",
+                "Wait for the MCP tool reload to finish before closing the app.",
+            )
+            return
         self.cancelled.set()
         self._set_ai_thinking(False)
         self.speech_jobs.put(None)
-        self._save_settings()
+        if save_settings:
+            self._save_settings()
         try:
             self.mcp_host.close()
         except Exception as exc:

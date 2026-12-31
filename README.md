@@ -1,8 +1,8 @@
 # Local Python Assistant
 
-A Windows desktop assistant with a local Ollama chat model and a bundled MCP server. It includes chat, voice input/output, weather, maps and location, image search, device information, and configurable assistant identity.
+A Windows desktop assistant with a local Ollama chat model and a bundled MCP server. It includes chat, voice input/output, live news, weather, maps and location, image search, device information, and configurable assistant identity.
 
-The chat model and speech recognition run locally. Weather, map lookup, image search, and the first Whisper model download require internet access; see the privacy notes in [Features](docs/FEATURES.md).
+The chat model and speech recognition run locally. News, weather, map lookup, image search, and the first Whisper model download require internet access; see the privacy notes in [Features](docs/FEATURES.md).
 
 ## Quick start
 

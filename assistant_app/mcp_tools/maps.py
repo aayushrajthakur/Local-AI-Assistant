@@ -149,6 +149,51 @@ def search_place(query: str) -> str:
     )
 
 
+def _validate_map_zoom(zoom):
+    if not isinstance(zoom, int) or isinstance(zoom, bool) or not 3 <= zoom <= 18:
+        raise ValueError("Map zoom must be an integer from 3 to 18.")
+    return zoom
+
+
+def _map_payload(place, latitude, longitude, zoom):
+    return json.dumps(
+        {
+            "place": place,
+            "latitude": latitude,
+            "longitude": longitude,
+            "zoom": zoom,
+        },
+        ensure_ascii=False,
+    )
+
+
+def show_map(place: str, zoom: int = 14) -> str:
+    """Show a named place inline; use a lower zoom to fit a country or region."""
+    place = place.strip()
+    if not place:
+        raise ValueError("Enter a place name or address to show on the map.")
+    zoom = _validate_map_zoom(zoom)
+    result = _find_place(place)
+    return _map_payload(
+        result["display_name"],
+        result["latitude"],
+        result["longitude"],
+        zoom,
+    )
+
+
+def show_map_at_current_location(zoom: int = 14) -> str:
+    """Show the consented current location inline, with optional map zoom."""
+    zoom = _validate_map_zoom(zoom)
+    coordinates = get_current_coordinates()
+    return _map_payload(
+        "Your current location",
+        coordinates["latitude"],
+        coordinates["longitude"],
+        zoom,
+    )
+
+
 def measure_distance_between_places(origin: str, destination: str) -> str:
     """Measure straight-line distance between two named places."""
     start = _find_place(origin)
